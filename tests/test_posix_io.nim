@@ -12,9 +12,6 @@ import
   ../chronos_file/posix_handle # readSeekable/writeSeekable: the seam's offset guard
 import helpers
 
-when defined(chronosFileUring):
-  import ../chronos_file/uring_io # uringAvailable(): skip io_uring tests on fallback
-
 suite "chronos_file: posix_io (read/write surface)":
   teardown:
     checkLeaks()
@@ -353,14 +350,14 @@ suite "chronos_file: posix_io (read/write surface)":
         failed = true
       check failed
 
-  when defined(chronosFileUring):
+  when seekSeamSuspends:
     asyncTest "seekable readLine suspends on refill and rolls back on cancel":
-      # io_uring backend (A4): the refill now suspends on the CQE, so a seekable
-      # readLine is no longer finished on return. The genuinely new arm of
-      # `refillReadBuf`'s rollback — drop the grown rbuf, leave `f.offset`, release
-      # the offset slot — is now reachable via a *real* cancellation, not only the
-      # error arm the sync-backend test could cover.
-      if not uringAvailable():
+      # Suspending backend (A4): the refill waits for the CQE (io_uring) or the
+      # worker's `pread` (thread pool), so a seekable readLine is no longer
+      # finished on return. The new arm of `refillReadBuf`'s rollback — drop the
+      # grown rbuf, leave `f.offset`, release the offset slot — is now reachable
+      # via a *real* cancellation, not only the error arm.
+      if not seekSeamAvailable():
         skip() # backend compiled in but unusable here: seam stays synchronous
         return
       let path = tempPath(".txt")
@@ -399,10 +396,10 @@ suite "chronos_file: posix_io (read/write surface)":
   else:
     asyncTest "seekable readLine completes synchronously (no cancellation point today)":
       # White-box (mirrors test_buffer_ownership.nim / A4): the refill's `pread`
-      # completes inline today, so a seekable readLine never suspends — its future is
-      # already finished before it is awaited, leaving no point at which a cancel
-      # could tear a refill. `refillReadBuf`'s cancel rollback is thus unreachable
-      # until the io_uring seam can leave a refill in flight; this check flips then.
+      # completes inline on the sync backend, so a seekable readLine never
+      # suspends — its future is already finished before it is awaited, leaving
+      # no point at which a cancel could tear a refill. `refillReadBuf`'s cancel
+      # rollback is unreachable here; the `seekSeamSuspends` arm exercises it.
       let path = tempPath(".txt")
       let f = openAsync(path, fmReadWrite)
       # A first line longer than one 4096-byte chunk forces a multi-refill read;
@@ -975,8 +972,8 @@ suite "chronos_file: posix_io (read/write surface)":
     # replicated in the positioned callers, so a *direct* seam call — and a
     # per-chunk `offset + written` that overflows int64 to negative inside a
     # partial-write loop — is rejected before either backend casts. Drive the seam
-    # directly to lock that in (runs on both backends: the guard precedes the
-    # `when uringCompiled` dispatch).
+    # directly to lock that in (runs on every backend: the guard precedes both
+    # `dispatchTo` branches).
     let path = tempPath(".bin")
     let f = openAsync(path, fmReadWrite)
     await f.write(@[byte 1, 2, 3])

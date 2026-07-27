@@ -9,8 +9,7 @@ import pkg/chronos/unittest2/asynctests
 import ../chronos_file
 import helpers
 
-when defined(chronosFileUring):
-  import ../chronos_file/uring_io # uringAvailable(): skip io_uring tests on fallback
+when seekSeamSuspends:
   import ../chronos_file/posix_handle # readSeekable/writeSeekable: per-chunk seam guard
 
 suite "chronos_file: posix_flush_close (flush, close, one-shot helpers)":
@@ -218,14 +217,14 @@ suite "chronos_file: posix_flush_close (flush, close, one-shot helpers)":
     w.close()
     removeFile(path)
 
-  when defined(chronosFileUring):
-    asyncTest "closeWait drains an in-flight io_uring seekable read (B4)":
-      # On the io_uring backend a seekable read suspends on the CQE, so it can be
-      # in flight at close. closeWait must cancel and drain it (tracked via
-      # `seekFuts`) before closing the fd, so the read's awaiter sees a graceful
-      # CancelledError and the kernel is done with the buffer first — the seekable
-      # analog of the FIFO closeWait above.
-      if not uringAvailable():
+  when seekSeamSuspends:
+    asyncTest "closeWait drains an in-flight seekable read (B4)":
+      # Under a suspending backend a seekable read can be in flight at close.
+      # closeWait must cancel and drain it (tracked via `seekFuts`) before
+      # closing the fd, so the awaiter sees a graceful CancelledError and the
+      # kernel is done with the buffer first — the seekable analog of the FIFO
+      # closeWait above.
+      if not seekSeamAvailable():
         skip() # backend compiled in but unusable here: no seekable op stays in flight
         return
       let path = tempPath(".bin")
@@ -234,7 +233,7 @@ suite "chronos_file: posix_flush_close (flush, close, one-shot helpers)":
         await g.write(newSeq[byte](256 * 1024))
         g.close()
       let f = openAsync(path, fmReadWrite)
-      let rfut = f.read(256 * 1024) # suspends on the io_uring CQE
+      let rfut = f.read(256 * 1024) # suspends on the CQE / the pool worker
       check not rfut.finished()
       check f.seekFuts.len == 1 # tracked as the in-flight seekable op
       await f.closeWait()
@@ -243,13 +242,13 @@ suite "chronos_file: posix_flush_close (flush, close, one-shot helpers)":
         discard await rfut # the drained read surfaces as cancelled
       removeFile(path)
 
-    asyncTest "closeWait drains every concurrent in-flight io_uring positioned op":
+    asyncTest "closeWait drains every concurrent in-flight positioned op":
       # Positioned `*At` ops take no offset slot, so several can be in flight at
       # once. Each must be tracked (in `seekFuts`) and drained by closeWait — not
-      # just the most recently submitted: an undrained op's CQE would otherwise land
-      # in a caller buffer freed after the fd is closed (use-after-free). This is
+      # just the most recently submitted: an undrained op would otherwise land in
+      # a caller buffer freed after the fd is closed (use-after-free). This is
       # the regression guard for that single-slot gap.
-      if not uringAvailable():
+      if not seekSeamAvailable():
         skip() # backend compiled in but unusable here: ops complete synchronously
         return
       let path = tempPath(".bin")
@@ -261,7 +260,7 @@ suite "chronos_file: posix_flush_close (flush, close, one-shot helpers)":
       var b1 = newSeq[byte](256 * 1024)
       var b2 = newSeq[byte](256 * 1024)
       # Two positioned reads, launched without awaiting in between, so both suspend
-      # on the ring concurrently.
+      # on the backend concurrently.
       let f1 = f.readBufferAt(0, addr b1[0], b1.len)
       let f2 = f.readBufferAt(256 * 1024, addr b2[0], b2.len)
       check not f1.finished()
@@ -278,13 +277,16 @@ suite "chronos_file: posix_flush_close (flush, close, one-shot helpers)":
       check f2.finished() and not f2.failed()
       removeFile(path)
 
-    asyncTest "synchronous close with an in-flight io_uring op raises (use closeWait)":
+    asyncTest "synchronous close with an in-flight seekable op raises (use closeWait)":
       # Synchronous `close` cannot await a drain, so rather than close the fd out
-      # from under a suspended io_uring op — risking a deferred-submit fd reuse or a
-      # write into a since-freed buffer — it refuses loudly and points the caller at
-      # `closeWait`, which cancels and drains first. (closeWait still reaches the
-      # shared close body, but only once every tracked op is finished.)
-      if not uringAvailable():
+      # from under a suspended op — risking fd reuse or a write into a freed
+      # buffer — it refuses loudly and points the caller at `closeWait`, which
+      # cancels and drains first.
+      #
+      # Runs under *every* suspending backend: gating this on io_uring alone is
+      # what let the thread-pool default ship with `closeImpl` still closing the
+      # fd under a queued job.
+      if not seekSeamAvailable():
         skip() # backend compiled in but unusable here: no seekable op stays in flight
         return
       let path = tempPath(".bin")
@@ -293,7 +295,7 @@ suite "chronos_file: posix_flush_close (flush, close, one-shot helpers)":
         await g.write(newSeq[byte](256 * 1024))
         g.close()
       let f = openAsync(path, fmReadWrite)
-      let rfut = f.read(256 * 1024) # suspends on the io_uring CQE
+      let rfut = f.read(256 * 1024) # suspends on the CQE / the pool worker
       check not rfut.finished()
       check f.seekFuts.len == 1
       expect(AsyncFileError):
@@ -304,6 +306,28 @@ suite "chronos_file: posix_flush_close (flush, close, one-shot helpers)":
       check f.isClosed
       expect(CancelledError):
         discard await rfut
+      removeFile(path)
+
+    asyncTest "synchronous close with an in-flight seekable *write* raises":
+      # The write half of the guard above, and the exact shape the pool build
+      # regressed on: a small `write` on a fresh handle is enough — the seam
+      # hands the buffer to a worker and returns unfinished, so `close` must
+      # refuse rather than release the fd underneath it.
+      if not seekSeamAvailable():
+        skip() # backend compiled in but unusable here: the write completes inline
+        return
+      let path = tempPath(".bin")
+      let f = openAsync(path, fmReadWrite)
+      let wfut = f.write(@[byte 1, 2, 3, 4])
+      check not wfut.finished()
+      check f.seekFuts.len == 1
+      expect(AsyncFileError):
+        f.close()
+      check not f.isClosed
+      await f.closeWait()
+      check f.isClosed
+      # The drained write is cancelled, never failed with EBADF from a closed fd.
+      check wfut.finished() and not wfut.failed()
       removeFile(path)
 
     asyncTest "a seam chunk re-entered once closeWait is draining is cancelled, not tracked":
@@ -329,7 +353,7 @@ suite "chronos_file: posix_flush_close (flush, close, one-shot helpers)":
       #      `AsyncFileError`.
       # Drive the seam directly with `f.closing` set (the exact state closeWait
       # establishes before it suspends) to exercise both.
-      if not uringAvailable():
+      if not seekSeamAvailable():
         skip() # backend compiled in but unusable here: the seam never tracks an op
         return
       let path = tempPath(".bin")

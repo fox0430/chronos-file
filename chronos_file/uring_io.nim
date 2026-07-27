@@ -6,6 +6,8 @@
 ## the library keeps the synchronous `pread`/`pwrite`/`fsync` path. With the
 ## define off (the default / every non-Linux target) this module is just the
 ## `uringCompiled = false` stub and pulls in no dependency on iori.
+## `-d:chronosFileNoUring` forces the stub even when `-d:chronosFileUring` is
+## also set — the test suite uses this to pin the other backends.
 ##
 ## **Buffer ownership under cancellation** — the low-level `*Buffer*` contract.
 ## The kernel writes into the caller's buffer until the CQE arrives, so a
@@ -17,7 +19,7 @@
 ## alive — zero-copy, no use-after-free. (The high-level owning API needs no
 ## caller-side rule: its buffer lives in the awaiting frame, kept alive the same way.)
 
-when defined(chronosFileUring) and defined(linux):
+when defined(chronosFileUring) and defined(linux) and not defined(chronosFileNoUring):
   import pkg/chronos
   import iori
 
@@ -127,19 +129,6 @@ when defined(chronosFileUring) and defined(linux):
 
     retFut.cancelCallback = onCancel
 
-  proc trackSeekFut*(f: AsyncFile, fut: Future[int]) =
-    ## Record `fut` in the file's in-flight seekable set so `close`/`closeWait` can
-    ## drain *all* of them (see `AsyncFileObj.seekFuts`), arming a settle callback
-    ## that removes this op's entry. Via `addTracked`/`removeTracked` (in `common`),
-    ## which keep removal O(1) so a batch settle is O(n) not O(n^2) (see `SeekFut`).
-    ## io_uring path only, so the synchronous backend carries no tracking cost.
-    let entry = addTracked(f.seekFuts, fut)
-    fut.addCallback(
-      proc(udata: pointer) {.gcsafe, raises: [].} =
-        # Fires once while `entry` is tracked, so its index is a live slot.
-        removeTracked(f.seekFuts, entry)
-    )
-
   proc clampLen(size: int): uint32 {.inline.} =
     # Seam is only entered with size > 0. A single op > 4 GiB is clamped to uint32;
     # the partial-write loop / short-read contract picks up the remainder. `min` is
@@ -226,5 +215,6 @@ else:
   const uringCompiled* = false
 
   proc uringAvailable*(): bool {.raises: [].} =
-    ## io_uring backend not compiled in (`-d:chronosFileUring` off or non-Linux).
+    ## io_uring backend not compiled in (`-d:chronosFileUring` off,
+    ## `-d:chronosFileNoUring` on, or non-Linux).
     false

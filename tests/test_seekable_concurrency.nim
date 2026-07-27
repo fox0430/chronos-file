@@ -7,11 +7,12 @@
 ## ops are turned away while it is held. No-op for non-seekable fds (they use the
 ## `readFut`/`writeFut` guards). See `AsyncFileBusyError`.
 ##
-## White-box: the seam (`pread`/`pwrite`) completes synchronously today, so two
-## ops never actually overlap yet — the busy path is unreachable black-box. These
-## tests drive the guard directly: setting `seekOpInFlight` stands in for "an op
-## is suspended mid-flight", then real ops are shown to reject and to recover once
-## it clears. Live overlap becomes reachable once the seam suspends (io_uring).
+## White-box: on the sync backend the seam (`pread`/`pwrite`) completes
+## synchronously, so the busy path is unreachable black-box. These tests drive
+## the guard directly: setting `seekOpInFlight` stands in for "an op is
+## suspended mid-flight", then real ops are shown to reject and to recover once
+## it clears. With a suspending backend (io_uring or the thread pool) the
+## real-in-flight test below covers the live overlap.
 
 from std/posix import mkfifo, Mode
 
@@ -19,10 +20,8 @@ import pkg/chronos/unittest2/asynctests
 
 import ../chronos_file
 import ../chronos_file/posix_handle # acquireOffsetGuard / releaseOffsetGuard
+import ../chronos_file/common # trackSeekFut: internal, deliberately not re-exported
 import helpers
-
-when defined(chronosFileUring):
-  import ../chronos_file/uring_io # uringAvailable(): skip io_uring tests on fallback
 
 suite "chronos_file: seekable single-in-flight offset contract":
   teardown:
@@ -233,14 +232,42 @@ suite "chronos_file: seekable single-in-flight offset contract":
     f.close()
     removeFile(path)
 
-  when defined(chronosFileUring):
-    asyncTest "a real in-flight seekable op rejects a concurrent one (io_uring)":
-      # With the io_uring seam suspending, two implicit-offset ops genuinely
-      # overlap — no white-box `seekOpInFlight` poking needed. The first holds the
-      # single offset slot across its CQE wait; a second implicit-offset op is
-      # rejected with AsyncFileBusyError, while an offset-independent positioned
-      # read proceeds.
-      if not uringAvailable():
+  when threadPoolCompiled:
+    asyncTest "append-mode writes are truly async under the thread pool":
+      # Mirror image of the io_uring carve-out test below. A worker can issue the
+      # same sequential `write(2)` the sync tail would, so the pool branch
+      # accepts `fmAppend`. The write therefore suspends like any other seekable
+      # write and is registered with `trackSeekFut`, so `closeWait` drains it
+      # instead of closing the fd out from under a still-writing worker.
+      if not poolWins():
+        skip() # pool does not win the seam on this build
+        return
+      let path = tempPath(".log")
+      let f = openAsync(path, fmAppend)
+
+      let w = f.write(@[byte 1, 2, 3, 4])
+      check not w.finished() # queued to a worker: suspends, unlike the sync tail
+      check f.seekFuts.len == 1 # ...and is tracked, so closeWait has it to drain
+      await w
+      check f.seekFuts.len == 0 # settle callback excised the entry
+
+      # closeWait must drain an append that is still in flight rather than close
+      # the fd underneath the worker.
+      let w2 = f.write(@[byte 5, 6, 7, 8])
+      check not w2.finished()
+      await f.closeWait()
+      check w2.finished()
+
+      check readFile(path) == "\x01\x02\x03\x04\x05\x06\x07\x08"
+      removeFile(path)
+
+  when seekSeamSuspends:
+    asyncTest "a real in-flight seekable op rejects a concurrent one":
+      # With a suspending seam, two implicit-offset ops genuinely overlap — no
+      # white-box `seekOpInFlight` poking needed. The first holds the offset
+      # slot across its CQE wait / worker syscall; a second implicit-offset op
+      # is rejected with AsyncFileBusyError, while a positioned read proceeds.
+      if not seekSeamAvailable():
         skip() # backend compiled in but unusable here: ops complete synchronously
         return
       let path = tempPath(".bin")
@@ -254,7 +281,7 @@ suite "chronos_file: seekable single-in-flight offset contract":
       expect(AsyncFileBusyError):
         discard await f.read(4) # concurrent implicit-offset op -> busy
 
-      # A positioned read touches no shared state and runs concurrently on the ring.
+      # A positioned read touches no shared state and runs concurrently alongside.
       check (await f.readAt(4, 4)) == @[byte 4, 5, 6, 7]
 
       # The first op still completes correctly and frees the slot.
@@ -264,20 +291,27 @@ suite "chronos_file: seekable single-in-flight offset contract":
       f.close()
       removeFile(path)
 
+  when defined(chronosFileUring):
     asyncTest "append-mode writes stay off the io_uring drain set (carve-out)":
       # Append has no io_uring write-at-end mode, so `writeSeekable` always takes
       # the synchronous `write` tail for an `fmAppend` fd: the write completes
-      # inline (never suspends on the ring) and is never registered with
-      # `trackSeekFut`, so `closeWait`/`closeImpl` have nothing to drain for it.
-      # This locks that carve-out even with a usable ring present — if a later
-      # change routed append through io_uring, the write would suspend
-      # (`not finished()`) and this test would fail, forcing the author to confirm
-      # `trackSeekFut` is wired (else `closeWait` would miss the in-flight op). The
-      # companion `assert not f.appendMode` in `writeSeekable` guards the same
-      # invariant on the code side.
+      # inline and is never registered with `trackSeekFut`, so `closeWait` has
+      # nothing to drain for it. This locks that carve-out even with a usable
+      # ring present — routing append through io_uring would make the write
+      # suspend and fail this test, forcing `trackSeekFut` to be wired.
+      #
+      # The carve-out is specific to the io_uring/sync pair. The thread pool runs
+      # a real `write(2)` on a worker, so where it is also compiled in the seam
+      # hands append to it and the write *does* suspend and *is* tracked — the
+      # opposite assertion, covered by the companion test above. Skip rather than
+      # contradict it.
       if not uringAvailable():
         skip() # backend compiled in but unusable: every write is synchronous anyway
         return
+      when threadPoolCompiled:
+        if threadPoolAvailable():
+          skip() # append goes to the pool on this build; see the companion test
+          return
       let path = tempPath(".log")
       let f = openAsync(path, fmAppend)
 
@@ -296,39 +330,38 @@ suite "chronos_file: seekable single-in-flight offset contract":
       check readFile(path) == "\x01\x02\x03\x04\x05\x06\x07\x08"
       removeFile(path)
 
-    asyncTest "trackSeekFut swap-removes each settled op in O(1), keeping seekFuts consistent":
-      # `trackSeekFut`'s settle callback excises its own entry by the index the
-      # `SeekFut` carries — kept current as siblings swap-remove — instead of an
-      # O(n) identity scan, so settling N concurrent positioned ops is O(n), not
-      # O(n^2). This pins the index bookkeeping the optimisation introduced:
-      # completing many tracked ops in a scrambled order must leave `seekFuts`
-      # holding exactly the still-pending ops at every step (each entry's `idx`
-      # matching its own slot), and empty once all have settled — nothing lost,
-      # duplicated, or left dangling at a stale index. The bookkeeping is pure
-      # (no kernel op), so this runs even on the sync fallback — no ring needed.
-      let f = AsyncFile() # inert container: trackSeekFut only touches f.seekFuts
-      var futs: seq[Future[int]] = @[]
-      for i in 0 ..< 6:
-        let fut = newFuture[int]("test.trackSeekFut")
-        trackSeekFut(f, fut)
-        futs.add(fut)
-      check f.seekFuts.len == 6
+  asyncTest "trackSeekFut swap-removes each settled op in O(1), keeping seekFuts consistent":
+    # `trackSeekFut`'s settle callback excises its own entry by the index the
+    # `SeekFut` carries — kept current as siblings swap-remove — instead of an
+    # O(n) scan, so settling N ops is O(n), not O(n^2). This pins the index
+    # bookkeeping: completing many tracked ops in a scrambled order must leave
+    # `seekFuts` holding exactly the still-pending ops at every step (each
+    # entry's `idx` matching its slot), and empty once all settle — nothing
+    # lost, duplicated, or dangling. Pure bookkeeping (no kernel op), so this
+    # runs on every build.
+    let f = AsyncFile() # inert container: trackSeekFut only touches f.seekFuts
+    var futs: seq[Future[int]] = @[]
+    for i in 0 ..< 6:
+      let fut = newFuture[int]("test.trackSeekFut")
+      trackSeekFut(f, fut)
+      futs.add(fut)
+    check f.seekFuts.len == 6
 
-      # Settle out of order so a moved entry later removes itself by its *updated*
-      # idx — the exact path a naive fixed-index scheme would corrupt.
-      var settled = 0
-      for idx in [5, 2, 0, 4, 1, 3]:
-        futs[idx].complete(idx)
-        await sleepAsync(0.milliseconds) # let the settle callback run a poll
-        inc settled
-        # The live set is exactly the not-yet-settled ops...
-        check f.seekFuts.len == futs.len - settled
-        for s in f.seekFuts:
-          check not s.fut.finished() # no settled op lingers in the set
-        # ...and every entry's recorded index still points at its own slot.
-        for j in 0 ..< f.seekFuts.len:
-          check f.seekFuts[j].idx == j
-      check f.seekFuts.len == 0 # all drained, nothing lost or duplicated
+    # Settle out of order so a moved entry later removes itself by its *updated*
+    # idx — the exact path a naive fixed-index scheme would corrupt.
+    var settled = 0
+    for idx in [5, 2, 0, 4, 1, 3]:
+      futs[idx].complete(idx)
+      await sleepAsync(0.milliseconds) # let the settle callback run a poll
+      inc settled
+      # The live set is exactly the not-yet-settled ops...
+      check f.seekFuts.len == futs.len - settled
+      for s in f.seekFuts:
+        check not s.fut.finished() # no settled op lingers in the set
+      # ...and every entry's recorded index still points at its own slot.
+      for j in 0 ..< f.seekFuts.len:
+        check f.seekFuts[j].idx == j
+    check f.seekFuts.len == 0 # all drained, nothing lost or duplicated
 
   asyncTest "the offset guard is a no-op on non-seekable fds":
     let path = tempPath(".fifo")

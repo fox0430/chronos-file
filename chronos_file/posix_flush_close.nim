@@ -7,34 +7,8 @@ from std/os import FilePermission
 import pkg/chronos
 import pkg/chronos/[osutils, oserrno]
 
-when not defined(nimdoc):
-  import pkg/chronos/threadsync
-else:
-  # Under `nim doc`, chronos 4.2.2's doc-stub branch omits
-  # `contains(PDispatcher, AsyncFD)`, which `threadsync` needs, so importing it
-  # fails to compile. Stub the few symbols we use for doc builds only.
-  # See also https://github.com/status-im/nim-chronos/pull/657
-  type
-    ThreadSignal = object
-    ThreadSignalPtr = ptr ThreadSignal
-
-  proc new(t: typedesc[ThreadSignalPtr]): Result[ThreadSignalPtr, string] =
-    discard
-
-  proc close(signal: ThreadSignalPtr): Result[void, string] =
-    discard
-
-  proc fireSync(
-      signal: ThreadSignalPtr, timeout = InfiniteDuration
-  ): Result[bool, string] =
-    discard
-
-  proc wait(
-      signal: ThreadSignalPtr
-  ): Future[void] {.async: (raises: [AsyncError, CancelledError]).} =
-    discard
-
-import common, posix_handle, posix_io, uring_io
+# `ThreadSignalPtr` (and its `nim doc` stub) comes from `common`.
+import uring_io, thread_pool_io, common, posix_handle, posix_io
 
 {.push raises: [].}
 
@@ -70,15 +44,14 @@ proc settleFlushSync(ctx: ptr FlushCtx) =
   ## `flushWorker` so the backstop test can reuse the exact same settle logic in
   ## a stand-in worker that deliberately never fires the completion signal.
   let res =
-    when defined(linux) or defined(android) or defined(freebsd) or defined(netbsd):
+    when hasFdatasync:
       if ctx.dataOnly:
         handleEintr(fdatasync(ctx.fd))
       else:
         handleEintr(fsync(ctx.fd))
     else:
-      # macOS / OpenBSD and friends do not provide `fdatasync` (referencing it
-      # is a C compile error there), so fall back to `fsync` regardless of
-      # `dataOnly`.
+      # No `fdatasync` here (see `hasFdatasync`); `fsync` regardless of
+      # `dataOnly` — the same substitution the pool worker makes.
       handleEintr(fsync(ctx.fd))
   ctx.errCode =
     if res == -1:
@@ -160,16 +133,35 @@ proc awaitFlushWorker(
   await signalWait.cancelAndWait()
   await watchdog.cancelAndWait()
 
+template flushVia(instanceExpr, seamProc: untyped): untyped {.dirty.} =
+  ## One backend branch of `flush`. The shape — probe → `noCancel(seam)` →
+  ## `finally` close the dup → return — is identical for every backend, so it
+  ## lives once here.
+  ##
+  ## The dup is the fd-reuse barrier: an op may still be queued when the caller
+  ## closes the file, and a raw fd could by then have been reused, syncing an
+  ## unrelated file. `noCancel` because an in-progress fsync cannot be aborted.
+  ## `{.dirty.}` so `await`, `dupFd` and `kind` resolve in the expanding body.
+  block:
+    let flushInst = instanceExpr
+    if not flushInst.isNil:
+      try:
+        discard
+          await noCancel(seamProc(flushInst, dupFd, kind == flushDataOnly, "flush"))
+      finally:
+        discard closeFd(dupFd)
+      return
+
 proc flush*(
     f: AsyncFile, kind = flushFull
 ): Future[void] {.async: (raises: [AsyncFileError]).} =
   ## Flushes buffered file data to the storage device (`fsync`, or `fdatasync`
-  ## when `kind == flushDataOnly`). It does **not** block the event loop — under
-  ## the io_uring backend (`-d:chronosFileUring`, when usable) the sync is an
-  ## io_uring fsync; otherwise it runs on a dedicated worker thread. Either way
-  ## other tasks keep running while the kernel writes back. Non-seekable fds
-  ## (pipes/FIFOs/ttys) cannot be synced and fail with EINVAL — they are rejected
-  ## up-front, before any worker thread or io_uring op is set up.
+  ## when `kind == flushDataOnly`). It does **not** block the event loop — the
+  ## sync runs on the io_uring backend, else a pooled worker, else a dedicated
+  ## per-flush worker thread. Either way other tasks keep running while the
+  ## kernel writes back. Non-seekable fds (pipes/FIFOs/ttys) cannot be synced
+  ## and fail with EINVAL — rejected up-front, before any worker or io_uring op
+  ## is set up.
   ##
   ## The worker syncs a `dup` of the descriptor (durability is a property of
   ## the file, not the descriptor), so calling `close`/`closeWait` while a
@@ -210,23 +202,15 @@ proc flush*(
   discard setDescriptorInheritance(dupFd, false)
 
   when uringCompiled:
-    # Resolve the thread-local ring once and thread it into `uringFsyncSeam`,
-    # rather than probing in `uringAvailable()` and again inside the seam. `flush`
-    # already rejected non-seekable fds above, so an unconditional probe is fine.
-    let u = uringInstance()
-    if not u.isNil:
-      # io_uring fdatasync/fsync on the dup. The dup is still the barrier (A6): iori
-      # submits via a deferred `callSoon` batch, so a raw fd could be closed — and
-      # reused — before `io_uring_enter` resolves it, fsyncing an unrelated file. The
-      # dup sidesteps that and lets close/closeWait run during the flush. `noCancel`
-      # because an in-progress fsync can't be aborted; the dup stays alive until the
-      # seam settles, then `finally` closes it (the CQE is already reaped).
-      try:
-        discard await noCancel(uringFsyncSeam(u, dupFd, kind == flushDataOnly, "flush"))
-      finally:
-        discard closeFd(dupFd)
-      return
+    # First backend: io_uring fdatasync/fsync on the dup.
+    flushVia(uringInstance(), uringFsyncSeam)
 
+  when threadPoolCompiled:
+    # Second backend: a pooled worker instead of spawning one thread per call.
+    flushVia(threadPoolInstance(), tpFsyncSeam)
+
+  # Fallback: one dedicated thread per flush. Kept even with a backend compiled
+  # in, because both probes are runtime.
   let signal = ThreadSignalPtr.new().valueOr:
     discard closeFd(dupFd)
     raise newAsyncFileError("flush: cannot create completion signal: " & error)
@@ -264,26 +248,19 @@ proc closeImpl(f: AsyncFile) {.raises: [AsyncFileError].} =
   ## no `closing` guard, so `closeWait` can call it while `f.closing` is set
   ## (the public `close` adds that guard).
   ##
-  ## Only the non-seekable EAGAIN futures (`readFut`/`writeFut`) are drained here.
-  ## A synchronous-backend seekable op completes inline, so nothing seekable is ever
-  ## in flight at `close`. Under io_uring a seekable op *can* be suspended (tracked in
-  ## `seekFuts`); synchronous `close` cannot await its drain, and closing the fd while
-  ## one is merely queued risks a deferred-submit fd-reuse (the hazard `flush` dups
-  ## around) and a write into a since-released buffer. With no safe synchronous
-  ## recovery it **raises** `AsyncFileError` when any tracked op is in flight — the
-  ## caller must use `closeWait`, which drains first (and reaches this body only once
-  ## every tracked future is `finished`, so the guard never fires for it).
+  ## Under a suspending backend a seekable op can be tracked in `seekFuts`;
+  ## sync `close` cannot await its drain, and closing the fd while one is
+  ## queued risks fd reuse and a write into a released buffer. So this
+  ## **raises** on any in-flight tracked op — the caller must use `closeWait`,
+  ## which drains first.
   if not f.opened or f.closed:
     return
 
-  when uringCompiled:
-    # Refuse a synchronous close that would strand an in-flight io_uring op (see the
-    # docstring). No-op on the synchronous backend (`seekFuts` always empty); under
-    # `closeWait` every tracked op is already `finished` here, so the check passes.
-    # `=destroy` asserts the negation of this same condition.
+  when seekSeamSuspends:
+    # Gated on `seekSeamSuspends` so a new suspending backend is caught here too.
     if hasInflightSeekOp(f.seekFuts):
       raise newAsyncFileError(
-        "close: an io_uring seekable op is still in flight; use closeWait to " &
+        "close: a seekable op is still in flight; use closeWait to " &
           "cancel and drain it (synchronous close cannot await the drain)"
       )
 
@@ -329,7 +306,7 @@ proc close*(f: AsyncFile) {.raises: [AsyncFileError].} =
   ## is failed rather than left pending forever; the caller should still avoid
   ## closing while operations are outstanding.
   ##
-  ## Under the io_uring backend an in-flight *seekable* op cannot be drained
+  ## Under a suspending backend an in-flight *seekable* op cannot be drained
   ## synchronously, so closing while one is outstanding raises `AsyncFileError`
   ## instead — closing the fd anyway would risk a deferred-submit fd-reuse or a
   ## write into a since-released buffer. Use `closeWait` for such handles; it
@@ -380,19 +357,16 @@ proc closeWait*(f: AsyncFile): Future[void] {.async: (raises: []).} =
     await f.readFut.cancelAndWait()
   if not f.writeFut.isNil and not f.writeFut.finished():
     await f.writeFut.cancelAndWait()
-  # And every in-flight io_uring seekable op (empty on the synchronous backend). Each
-  # `cancelAndWait` drives the drain-on-cancel wrapper: it issues ASYNC_CANCEL and
-  # waits for the real CQE, so the kernel is done with that op's buffer before the fd
-  # closes below. Concurrent positioned `*At` ops each have their own entry, so all
-  # are drained, not just the most recent. Snapshot the seq first — each op's settle
-  # callback removes its own entry, so iterating the live seq would skip ops. Issue
-  # every cancel up front and `allFutures` them so the N drains overlap (safe: a
-  # sibling whose CQE lands during another's drain just completes normally). Awaiters
-  # see `CancelledError`. New ops can't join: `f.closing` is set, so the seam rejects
-  # them — and a multi-chunk sibling that resumes mid-drain and resubmits gets a
-  # `CancelledError` too, not an `AsyncFileError` (see the `f.closing` branch in
-  # `readSeekable`/`writeSeekable`). `noCancel` stops a cancel of `closeWait` itself
-  # from interrupting the drain.
+  # And every in-flight seekable op (empty on the synchronous backend). Each
+  # `cancelAndWait` drives that backend's drain, so the kernel is done with the
+  # op's buffer before the fd closes below. Concurrent positioned `*At` ops each
+  # have their own entry, so all are drained. Snapshot the seq first — each op's
+  # settle callback removes its own entry, so iterating the live seq would skip
+  # ops. Issue every cancel up front and `allFutures` them so the drains
+  # overlap. Awaiters see `CancelledError`. New ops can't join: `f.closing` is
+  # set, so the seam rejects them (a multi-chunk sibling resuming mid-drain gets
+  # `CancelledError` too). `noCancel` stops a cancel of `closeWait` itself from
+  # interrupting the drain.
   let pending = f.seekFuts
   var drains: seq[Future[void]]
   for s in pending:

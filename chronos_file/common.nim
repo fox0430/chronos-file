@@ -8,11 +8,45 @@
 import pkg/chronos
 import pkg/chronos/[osutils, oserrno]
 
+when not defined(nimdoc):
+  import pkg/chronos/threadsync
+  export threadsync
+else:
+  # `nim doc` on chronos 4.2.2 fails to compile `threadsync` (its doc-stub is
+  # incomplete). Stub the few symbols used by the flush and thread-pool paths,
+  # shared here so a signature drift breaks both doc builds together.
+  type
+    ThreadSignal* = object
+    ThreadSignalPtr* = ptr ThreadSignal
+
+  proc new*(t: typedesc[ThreadSignalPtr]): Result[ThreadSignalPtr, string] =
+    discard
+
+  proc close*(signal: ThreadSignalPtr): Result[void, string] =
+    discard
+
+  proc fireSync*(
+      signal: ThreadSignalPtr, timeout = InfiniteDuration
+  ): Result[bool, string] =
+    discard
+
+  proc wait*(
+      signal: ThreadSignalPtr
+  ): Future[void] {.async: (raises: [AsyncError, CancelledError]).} =
+    discard
+
 {.push raises: [].}
+
+const hasFdatasync* =
+  when defined(linux) or defined(android) or defined(freebsd) or defined(netbsd):
+    true
+  else:
+    # Referencing `fdatasync` is a C compile error here; callers use `fsync`.
+    false ## Single answer for every flush path so backends pick the same syscall.
 
 type
   SeekFut* = ref object
-    ## One tracked in-flight io_uring *seekable* seam op (see `addTracked`). Wraps
+    ## One tracked in-flight *seekable* seam op (see `addTracked`). Wraps
     ## the seam future with `idx`, its *current* slot in `AsyncFileObj.seekFuts`.
     ## `addTracked`/`removeTracked` are the seq's only mutators and keep `idx` in
     ## sync as siblings swap-remove, so a settling op excises its own entry in O(1)
@@ -44,15 +78,15 @@ type
     writeFut*: Future[void]
       ## In-flight `writeBuffer` future while it waits on `addWriter2`.
     seekFuts*: seq[SeekFut]
-      ## In-flight io_uring *seekable* seam futures (populated only under
-      ## `-d:chronosFileUring`; always empty on the synchronous backend). Tracks
-      ## *every* suspended seekable read/write so `closeWait` can drain them all
-      ## before closing the fd — the seekable analog of `readFut`/`writeFut`. Mutated
-      ## only via `addTracked`/`removeTracked` (O(1) removal; see `SeekFut`).
-      ## Implicit-offset ops are single-in-flight (`seekOpInFlight`), but concurrent
-      ## positioned `*At` ops take no slot, so each gets its own entry and `closeWait`
-      ## drains all of them. Synchronous `close`/`=destroy` cannot await a drain, so a
-      ## handle with an op in flight must be closed with `closeWait` (see `closeImpl`).
+      ## In-flight *seekable* seam futures. Populated by every suspending backend
+      ## (io_uring and the thread pool); empty only on the synchronous backend,
+      ## where the seam completes inline. Tracks every suspended seekable
+      ## read/write so `closeWait` can drain them all before closing the fd —
+      ## the seekable analog of `readFut`/`writeFut`. Mutated only via
+      ## `addTracked`/`removeTracked` (O(1) removal; see `SeekFut`). Concurrent
+      ## positioned `*At` ops each get their own entry. Synchronous
+      ## `close`/`=destroy` cannot await a drain, so a handle with an op in
+      ## flight must be closed with `closeWait` (see `closeImpl`).
     seekOpInFlight*: bool
       ## Single in-flight slot for the *seekable* implicit-offset family
       ## (`read`/`write`/`readLine` and compound forms, which share `offset`):
@@ -60,19 +94,18 @@ type
       ## whole logical op (every chunk of a multi-chunk read), so it is atomic.
       ## Positioned reads (`readAt`/`readBufferAt`) ignore it; positioned writes
       ## and positioning ops are turned away via `checkOffsetIdle`. No-op for
-      ## non-seekable fds (they use `readFut`/`writeFut`). Set and cleared within
-      ## one synchronous run today; load-bearing once the seam suspends (io_uring).
-      ## See `acquireOffsetGuard`.
+      ## non-seekable fds (they use `readFut`/`writeFut`). Load-bearing once the
+      ## seam suspends (io_uring or the thread pool). See `acquireOffsetGuard`.
     appendMode*: bool
-      ## True when opened with `fmAppend`. Append-mode writes use a sequential
-      ## `write` (the kernel appends atomically) instead of `pwrite` at
-      ## `offset`: POSIX specifies that `pwrite` honours its offset even under
-      ## `O_APPEND`, so on conforming platforms (macOS/BSD) it would overwrite
-      ## at a stale offset rather than append — only Linux deviates and appends
-      ## regardless (a documented quirk). Positioned writes (`writeAt`/
-      ## `writeBufferAt`) are rejected: on Linux the kernel would silently
-      ## append instead of writing at the requested offset, and allowing them
-      ## only off-Linux would make behavior platform-dependent.
+      ## True when opened with `fmAppend`. Fixed at open; multi-chunk write
+      ## loops assume it does not change mid-flight.
+      ##
+      ## Append-mode writes use a sequential `write` (the kernel appends
+      ## atomically) instead of `pwrite` at `offset`: POSIX specifies that
+      ## `pwrite` honours its offset even under `O_APPEND`, so on conforming
+      ## platforms it would overwrite at a stale offset — only Linux deviates.
+      ## Positioned writes (`writeAt`/`writeBufferAt`) are rejected: on Linux
+      ## the kernel would silently append instead.
     closed*: bool
       ## Set by `close` so a second `close` is a no-op (avoids closing an fd that
       ## may already have been reused).
@@ -313,14 +346,12 @@ proc isInflight*(s: SeekFut): bool {.inline.} =
 
 proc hasInflightSeekOp*(seekFuts: seq[SeekFut]): bool =
   ## True iff any op in `seekFuts` is still suspended (`isInflight`). The single
-  ## condition both teardown paths reason about, shared so they cannot diverge:
-  ##   * `closeImpl` **raises** `AsyncFileError` — synchronous `close` can't await
-  ##     the drain, and closing the fd under a live op risks a deferred-submit
-  ##     fd-reuse / a write into a since-released buffer.
-  ##   * `=destroy` **asserts** it is false — likewise can't await, and by the
-  ##     reachability invariant (iori roots the bridge future until the CQE is
-  ##     reaped) it only runs once every tracked op has settled.
-  ## Trivially false on the synchronous backend, where `seekFuts` stays empty.
+  ## condition both teardown paths share so they cannot diverge: `closeImpl`
+  ## **raises** `AsyncFileError` on it (synchronous `close` can't await the
+  ## drain, and closing the fd under a live op risks fd-reuse / a write into a
+  ## released buffer), while `=destroy` **asserts** it is false (it only runs
+  ## once every tracked op has settled). Trivially false on the synchronous
+  ## backend, where `seekFuts` stays empty.
   for s in seekFuts:
     if s.isInflight():
       return true
@@ -328,30 +359,26 @@ proc hasInflightSeekOp*(seekFuts: seq[SeekFut]): bool =
 proc `=destroy`(f: AsyncFileObj) =
   ## Best-effort safety net for a forgotten `close`: release the fd (and, for
   ## non-seekable fds, its dispatcher registration). Prefer `close`/`closeWait`.
-  ## While an op is in flight the handle stays reachable, so this won't run until it
-  ## settles (a pipe/FIFO read/write is held by the dispatcher's readiness callback;
-  ## an io_uring seekable op by its `seekFuts` settle callback, via iori's bridge
-  ## future — both capture this handle). Don't depend on that ordering, though: the
-  ## destructor can neither fail nor cancel a pending future, so rather than trust
-  ## the invariant silently it **asserts** no io_uring seekable op is in flight
+  ## While an op is in flight the handle stays reachable, so this won't run until
+  ## it settles; don't depend on that ordering — the destructor can neither fail
+  ## nor cancel a pending future, so it **asserts** no seekable op is in flight
   ## (`hasInflightSeekOp`), mirroring `closeImpl` which raises on the same state.
   ##
   ## The dispatcher registration is thread-local, so this is only safe when the
-  ## destructor runs on the dispatcher-owning thread while that dispatcher is alive.
-  ## A handle dropped on another thread or after loop shutdown is outside that
-  ## window — one more reason to close explicitly.
+  ## destructor runs on the dispatcher-owning thread while that dispatcher is
+  ## alive — one more reason to close explicitly.
   ##
   ## Only acts on a handle a real constructor opened: a default `AsyncFile()` has
   ## `opened == false` and owns no fd, so it must not touch fd 0 or unregister an
   ## fd that was never registered (which would abort in the dispatcher).
   if f.opened and not f.closed:
-    # No tracked io_uring op can be in flight here (reachability invariant above).
-    # Assert rather than trust silently: were it broken (ring torn down, reachability
-    # lost), closing the fd and freeing the buffers below would be a UAF under a live
-    # kernel op. `doAssert` survives `-d:danger` (the point of a UAF net); the check
-    # is once-per-handle and empty on the synchronous backend.
+    # No tracked seekable op can be in flight here (reachability invariant).
+    # Assert rather than trust silently: were it broken, closing the fd and
+    # freeing the buffers below would be a UAF under a live kernel op / worker
+    # syscall. `doAssert` survives `-d:danger`; the check is once-per-handle and
+    # empty on the synchronous backend.
     doAssert not hasInflightSeekOp(f.seekFuts),
-      "=destroy ran with an io_uring seekable op still in flight; the handle was " &
+      "=destroy ran with a seekable op still in flight; the handle was " &
         "collected under a live kernel op — close such handles with closeWait"
 
     if not f.seekable:
@@ -369,3 +396,15 @@ proc `=destroy`(f: AsyncFileObj) =
     `=destroy`(f.readFut)
     `=destroy`(f.writeFut)
     `=destroy`(f.seekFuts)
+
+proc trackSeekFut*(f: AsyncFile, fut: Future[int]) =
+  ## Record `fut` in the file's in-flight seekable set so `close`/`closeWait`
+  ## can drain all of them (see `AsyncFileObj.seekFuts`), arming a settle
+  ## callback that removes this op's entry in O(1). Called from the suspending
+  ## backends' seam branches only, so the synchronous backend pays no cost.
+  let entry = addTracked(f.seekFuts, fut)
+  fut.addCallback(
+    proc(udata: pointer) {.gcsafe, raises: [].} =
+      # Fires once while `entry` is tracked, so its index is a live slot.
+      removeTracked(f.seekFuts, entry)
+  )

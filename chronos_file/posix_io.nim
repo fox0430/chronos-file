@@ -16,10 +16,9 @@ proc readBufferSeekable(
   ## Seekable branch of `readBuffer`: drop any `readLine` read-ahead, read at the
   ## tracked `f.offset` through the `readSeekable` seam, then advance the offset.
   ## Split out so the raw `readBuffer` can `return` this future for seekable fds
-  ## while keeping its non-seekable EAGAIN/`addReader2` machinery inline. On the
-  ## synchronous backend the seam completes inline, so this never suspends; under
-  ## the io_uring backend it suspends until the CQE and can be cancelled mid-read
-  ## (see `readSeekable`).
+  ## while keeping its non-seekable EAGAIN/`addReader2` machinery inline.
+  ## Suspends and is cancellable under any suspending backend; completes inline
+  ## only on the synchronous backend.
   ##
   ## Single-in-flight guard: a standalone read (`alreadyGuarded = false`) takes
   ## and releases the `offset` slot itself; a multi-chunk caller holds it once
@@ -34,23 +33,20 @@ proc writeBufferSeekable(
     f: AsyncFile, buf: pointer, size: int
 ): Future[void] {.async: (raises: [AsyncFileError, CancelledError]).} =
   ## Seekable branch of `writeBuffer`: drop any `readLine` read-ahead, then write
-  ## the whole buffer through the append-aware `writeSeekable` seam one chunk at a
-  ## time, advancing `f.offset` per successful chunk. So a mid-write *error* leaves
-  ## `f.offset` consistent with the bytes actually written — the failing chunk wrote
-  ## nothing and every chunk folded into the offset completed. Split out so the raw
-  ## `writeBuffer` can `return` this future for seekable fds while keeping its
-  ## non-seekable EAGAIN/`addWriter2` machinery inline. On the synchronous backend
-  ## the seam completes inline, so this never suspends; under io_uring each chunk
-  ## suspends until the CQE and can be cancelled between chunks (see `writeSeekable`).
+  ## the whole buffer through the append-aware `writeSeekable` seam one chunk at
+  ## a time, advancing `f.offset` per successful chunk. So a mid-write *error*
+  ## leaves `f.offset` consistent with the bytes actually written. Split out so
+  ## the raw `writeBuffer` can `return` this future for seekable fds while
+  ## keeping its non-seekable EAGAIN/`addWriter2` machinery inline. Each chunk
+  ## suspends and is cancellable under any suspending backend; completes inline
+  ## on the sync one.
   ##
-  ## A mid-write *cancellation* under io_uring is weaker, by design: drain-on-cancel
-  ## lets the cancel win (see `wireDrain`). If a chunk's write durably landed but its
-  ## CQE is reaped in the same tick the cancel arrives, the seam settles `Cancelled`
-  ## and discards the byte count, so the `await` raises before that chunk's
-  ## `f.offset.inc`. `f.offset` can thus lag the bytes on disk by up to one chunk —
-  ## after a cancelled seekable write the position is unreliable, so `setFilePos`
-  ## before resuming implicit-offset I/O or the next read/write may overwrite the
-  ## durably-written tail.
+  ## A mid-write *cancellation* under a suspending backend is weaker by design:
+  ## if a chunk's write landed but its completion is reaped in the same tick the
+  ## cancel arrives, the seam settles `Cancelled` and discards the byte count,
+  ## so `f.offset` can lag the bytes on disk by up to one chunk. After a
+  ## cancelled seekable write the position is unreliable — `setFilePos` before
+  ## resuming implicit-offset I/O.
   ##
   ## Takes the single-in-flight `offset` slot once, held across the whole
   ## partial-write loop, so a concurrent implicit-offset op is rejected with
@@ -84,8 +80,7 @@ proc readBufferImpl(
     # Regular files / block devices: read at the tracked offset through the
     # seekable seam, which never returns EAGAIN — so this path needs none of the
     # raw-future EAGAIN/`addReader2` machinery below. The seam helper owns the
-    # backend (a synchronous `pread`, or an io_uring submission that suspends) and
-    # the offset bookkeeping; either way the kernel file position is untouched.
+    # backend and the offset bookkeeping; the kernel file position is untouched.
     return readBufferSeekable(f, buf, size, alreadyGuarded)
 
   let retFuture = newFuture[int]("chronos_file.readBuffer")
@@ -168,13 +163,14 @@ proc readBuffer*(
   ##
   ## **Buffer ownership / cancellation:** the caller owns `buf` and must keep it
   ## valid until the returned future *settles* — not merely until it completes.
-  ## Cancellation drains the in-flight read before the future resolves, so cancel
-  ## with `cancelAndWait` and do not release `buf` until that returns. (On the
-  ## synchronous backend a seekable read completes without suspending, so there is
-  ## no cancellation point; stating the rule now keeps the contract stable once the
-  ## io_uring backend can leave a read in flight across a cancel.) For a buffer the
-  ## library owns and manages — fully cancel-safe, with no caller-side lifetime
-  ## rule — use the high-level `read`/`readAt` instead.
+  ## Cancel with `cancelAndWait` and do not release `buf` until it returns: the
+  ## pool hands `buf` straight to a worker's `pread`, so freeing it early is a
+  ## use-after-free. For a library-owned buffer use the high-level
+  ## `read`/`readAt` instead.
+  ##
+  ## A cancelled read can leave `buf` **partially overwritten** with an
+  ## unknowable number of bytes — treat `buf` as indeterminate. `f.offset` is
+  ## not advanced in that case.
   ##
   ## This is the low-level path and bypasses the `readLine` pushback buffer, so
   ## do not interleave `readBuffer` with `readLine` on the same file.
@@ -192,20 +188,15 @@ proc writeBuffer*(
   ##
   ## **Buffer ownership / cancellation:** the caller owns `buf` and must keep it
   ## valid until the returned future *settles* — not merely until it completes.
-  ## Cancellation drains the in-flight write before the future resolves, so cancel
-  ## with `cancelAndWait` and do not release `buf` until that returns. (On the
-  ## synchronous backend a seekable write completes without suspending, so there is
-  ## no cancellation point; stating the rule now keeps the contract stable once the
-  ## io_uring backend can leave a write in flight across a cancel.) For a buffer the
-  ## library owns and manages — fully cancel-safe, with no caller-side lifetime
-  ## rule — use the high-level `write`/`writeAt` instead.
+  ## Cancel with `cancelAndWait` and do not release `buf` until it returns: the
+  ## pool hands `buf` straight to a worker's `pwrite`/`write`, so freeing it
+  ## early is a use-after-free. For a library-owned buffer use the high-level
+  ## `write`/`writeAt` instead.
   ##
-  ## On a seekable fd, a cancel can also leave the *file position* behind the bytes
-  ## actually written: a chunk whose io_uring write completes in the same tick the
-  ## cancel lands is drained as `Cancelled` with its byte count discarded, so
-  ## `f.offset` may lag the durably-written tail by up to one chunk. Treat the
-  ## position as unreliable after a cancelled write — `setFilePos` before resuming
-  ## `read`/`write`, or they may overwrite those bytes. The positioned `*At` ops
+  ## On a seekable fd, a cancel can also leave the *file position* behind the
+  ## bytes actually written: `f.offset` may lag the durably-written tail by up
+  ## to one chunk. Treat the position as unreliable after a cancelled write —
+  ## `setFilePos` before resuming `read`/`write`. The positioned `*At` ops
   ## ignore `f.offset` and are unaffected.
   ##
   ## Not atomic on non-seekable fds (pipe/FIFO/tty): if the write suspends on a
@@ -222,13 +213,9 @@ proc writeBuffer*(
   # straight to the seam helper, which returns its own future, so the
   # regular-file hot path allocates no unused `retFuture` here.
   if uerr.isNil and size > 0 and f.seekable:
-    # Regular files / block devices: write at the tracked offset through the
-    # seekable seam — pwrite normally, or a sequential write() in append mode so
-    # the kernel picks the end of file (atomic append) on every platform (pwrite
-    # would only append on Linux and would overwrite at a stale offset on
-    # POSIX-conforming platforms). The seam is append-aware and the helper
-    # advances `f.offset` per successful chunk; the synchronous backend completes
-    # inline, while io_uring suspends per chunk (append always stays synchronous).
+    # Regular files / block devices: pwrite, or a sequential write() in append
+    # mode for atomic-end semantics. The seam is append-aware; the helper
+    # advances `f.offset` per chunk.
     return writeBufferSeekable(f, buf, size)
 
   let retFuture = newFuture[void]("chronos_file.writeBuffer")
@@ -466,12 +453,11 @@ proc readExactly*(
   ## cancel-safe), `readExactly` consumes bytes across several reads. On a
   ## non-seekable fd (pipe/FIFO/tty), cancelling after some bytes have already
   ## been read discards them — pipe bytes cannot be un-read, and any `readLine`
-  ## pushback consumed by an earlier iteration is not restored. On a seekable file
-  ## the same caveat applies only under the io_uring backend: each chunk suspends
-  ## until its CQE, so cancelling after some chunks have completed discards the
-  ## partial buffer while `f.offset` stays advanced past the bytes already read.
-  ## On the synchronous backend every chunk completes inline, so `readExactly`
-  ## never suspends and there is no point at which it can be cancelled mid-way.
+  ## pushback consumed by an earlier iteration is not restored. On a seekable
+  ## file the same caveat applies under any suspending backend: cancelling after
+  ## some chunks have completed discards the partial buffer while `f.offset`
+  ## stays advanced past the bytes already read. On the synchronous backend
+  ## every chunk completes inline, so there is no mid-way cancellation point.
   checkOpen(f)
 
   if size <= 0:
@@ -496,9 +482,8 @@ proc readExactlyString*(
   ## `readExactly` returning a `string` instead of `seq[byte]`. Reads exactly
   ## `size` bytes, raising `AsyncFileIncompleteError` if end of file is reached
   ## first; `size <= 0` returns `""`. Shares `readExactly`'s contract, including
-  ## its cancellation caveat (bytes consumed by earlier iterations are discarded if
-  ## cancelled mid-way — always on a non-seekable fd, and on a seekable fd under
-  ## the io_uring backend).
+  ## its cancellation caveat (bytes consumed by earlier iterations are discarded
+  ## if cancelled mid-way).
   checkOpen(f)
 
   if size <= 0:
@@ -602,14 +587,13 @@ proc readLine*(
   ## e.g. the writer sent `\c\L` together) CRLF is still recognised as one
   ## terminator.
   ##
-  ## If a mid-line read fails — or is cancelled — the partial line so far is lost
-  ## with the exception and the position stays where reading stopped (mid-line, not
-  ## at its start); the handle stays consistent and usable. On a seekable file the
-  ## refill is the sole suspension point and rolls its state back on a failed or
-  ## cancelled refill (see `refillReadBuf`). On the synchronous backend it completes
-  ## inline, so no such cancellation point exists; under the io_uring backend the
-  ## refill can be left in flight, so a cancel there discards the partial line just
-  ## as above.
+  ## If a mid-line read fails — or is cancelled — the partial line so far is
+  ## lost with the exception and the position stays where reading stopped
+  ## (mid-line, not at its start); the handle stays consistent and usable. On a
+  ## seekable file the refill is the sole suspension point and rolls its state
+  ## back on a failed or cancelled refill (see `refillReadBuf`); on the
+  ## synchronous backend it completes inline, so no such cancellation point
+  ## exists.
   ##
   ## An *already complete* line is never lost to a post-CR peek *error*: once the
   ## terminator is read, an I/O failure of the peek (the refill needed only to tell
@@ -764,19 +748,20 @@ proc readBufferAt*(
   ##
   ## **Buffer ownership / cancellation:** the caller owns `buf` and must keep it
   ## valid until the returned future *settles* (see `readBuffer` for the full
-  ## contract): cancellation drains the in-flight read before the future resolves,
-  ## so cancel with `cancelAndWait` and do not release `buf` until that returns.
-  ## For a library-owned buffer use the high-level `readAt` instead.
+  ## contract): cancellation drains the in-flight read before the future
+  ## resolves, so cancel with `cancelAndWait` and do not release `buf` until
+  ## that returns. A cancelled read leaves `buf` partially overwritten — see
+  ## `readBuffer`. For a library-owned buffer use the high-level `readAt`.
   ##
   ## Argument order: `offset` comes first, consistent with the high-level
   ## `readAt(f, offset, size)` (this is *not* the `pread(fd, buf, size, offset)`
   ## C order — `offset` leads in every `*At` proc).
   ##
   ## Because it never touches `f.offset`, it does not interfere with concurrent
-  ## implicit-offset I/O (`read`/`write`). On the synchronous backend every seekable
-  ## op completes inline, so distinct ops never overlap mid-flight and the value here
-  ## is offset-independence, not interleaving; under io_uring positioned reads suspend,
-  ## so concurrent `*At` ops can genuinely be in flight together (each tracked for
+  ## implicit-offset I/O (`read`/`write`). On the synchronous backend every
+  ## seekable op completes inline, so the value here is offset-independence, not
+  ## interleaving; under a suspending backend positioned reads suspend, so
+  ## concurrent `*At` ops can genuinely be in flight together (each tracked for
   ## `closeWait` to drain — see `seekFuts`).
   let uerr = usabilityError(f)
 

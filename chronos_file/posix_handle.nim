@@ -7,7 +7,12 @@ from std/os import FilePermission
 import pkg/chronos
 import pkg/chronos/[osutils, oserrno]
 
-import common, posix_backend, uring_io
+import uring_io, thread_pool_io, common, posix_backend
+
+const seekSeamSuspends* = uringCompiled or threadPoolCompiled
+  ## Single answer to "can a seekable op still be in flight after the seam
+  ## returned?" — every consumer branches on this rather than naming a backend.
+  ## A new suspending backend extends this expression.
 
 {.push raises: [].}
 
@@ -116,6 +121,30 @@ template withOffsetGuard*(f: AsyncFile, body: untyped) =
   ## See the three-argument overload for the acquire-before-try contract.
   withOffsetGuard(f, false, body)
 
+when threadPoolCompiled:
+  # Adapt the pool seams to `seekableSeam`'s uniform signature. The write seam
+  # takes `f` for `f.appendMode`: a worker can issue the sequential `write(2)`
+  # append needs.
+  proc poolReadSeam(
+      f: AsyncFile,
+      p: ThreadPool,
+      buf: pointer,
+      size: int,
+      offset: int64,
+      context: string,
+  ): Future[int] {.async: (raw: true, raises: [AsyncFileError, CancelledError]).} =
+    return tpReadSeam(p, cint(f.fd), buf, size, offset, context)
+
+  proc poolWriteSeam(
+      f: AsyncFile,
+      p: ThreadPool,
+      buf: pointer,
+      size: int,
+      offset: int64,
+      context: string,
+  ): Future[int] {.async: (raw: true, raises: [AsyncFileError, CancelledError]).} =
+    return tpWriteSeam(p, cint(f.fd), buf, size, offset, context, f.appendMode)
+
 template seekableSeam(
     f: AsyncFile,
     buf: pointer,
@@ -126,86 +155,75 @@ template seekableSeam(
     pinAppend: static bool,
     ringEligible: untyped,
     uringSeam: untyped,
+    poolSeam: untyped,
     syncBody: untyped,
 ) =
-  ## Shared skeleton of the two seekable seams, spliced in as each proc's *whole*
-  ## body so its `return`s leave the seam — nothing may follow a `seekableSeam(...)`
-  ## call (it would be unreachable, and Nim does not warn). Steps: reject a negative
-  ## offset; under the io_uring backend dispatch a usable, ring-eligible op through
-  ## `uringSeam` (with the per-chunk close-drain guard, registered for the drain);
-  ## otherwise complete inline from `syncBody`. `readSeekable`/`writeSeekable` differ
-  ## only in `ringEligible` (read serves append files, write excludes them — io_uring
-  ## has no write-at-end mode), `uringSeam`, `pinAppend` (write pins the append
-  ## carve-out, read does not), `opName`, and `syncBody`. The future id is derived
-  ## from `opName` (`futId`) so it cannot drift. Folding both seams into one place
-  ## writes the per-chunk close-drain guard — which `closeWait`'s "reject new ops"
-  ## invariant depends on — once, not hand-copied where tightening one could miss
-  ## the other.
+  ## Shared body of the seekable seams, spliced in as each proc's whole body so
+  ## its `return`s leave the seam. Steps: reject a negative offset; try each
+  ## suspending backend in order (io_uring → pool) via `dispatchTo`; otherwise
+  ## complete inline from `syncBody`.
   ##
-  ## Non-`untyped` params are substituted at each use site, not bound once, so callers
-  ## must pass side-effect-free expressions (`f`/`buf`/`size`/`offset` are read
-  ## several times); both current callers pass plain symbols.
+  ## Seams share one body and backends share `dispatchTo`, so the close-drain
+  ## guard that `closeWait` relies on lives in one place. Non-`untyped` params
+  ## expand at each use site, so pass side-effect-free expressions.
   #
-  # Derived from the literal `opName` so the two seams cannot disagree; a `const` so
-  # it still satisfies `newFuture`'s `static string` (a runtime `let` would not).
+  # Derived from the literal `opName` so the two seams cannot disagree; a `const`
+  # so it satisfies `newFuture`'s `static string`.
   const futId = "chronos_file." & opName & "Seekable"
   #
-  # A negative offset has no positioned meaning — reject it here, the single guard
-  # for *both* backends, before the io_uring `uint64(offset)` cast in `wireRwSeam`.
-  # io_uring reads `(u64)-1` as "current file position" (WRITE advances it), silently
-  # diverging from `pread`/`pwrite` (which EINVAL) into a stale-position read /
-  # data-placement bug; rejecting before either backend makes both fail alike. Also
-  # catches a per-chunk `offset + written` that wrapped negative in a partial loop
-  # (unchecked builds only — checked builds OverflowDefect at the caller's add first;
-  # both need an ~8-EiB offset, unreachable). The implicit-offset path feeds
-  # `f.offset` (kept >= 0 by `setFilePos`), so it never fires there.
+  # A negative offset has no positioned meaning — reject it here, the single
+  # guard for all backends, before the io_uring `uint64(offset)` cast (io_uring
+  # reads `(u64)-1` as "current file position", diverging from `pread`/`pwrite`
+  # which EINVAL). Also catches a per-chunk `offset + written` that wrapped
+  # negative. The implicit-offset path feeds `f.offset` (kept >= 0), so it never
+  # fires there.
   if offset < 0:
     return failedFuture(
       futId, newAsyncFileError("negative " & opName & " offset: " & $offset)
     )
-  when uringCompiled:
-    # Only ring-eligible seekable fds go through io_uring. A non-seekable fd reaches a
-    # seam only via a misdirected positioned op (`*At` on a pipe/FIFO), whose contract
-    # is ESPIPE: the sync `pread`/`pwrite` below gives that, whereas an io_uring op on
-    # a pipe would *block* (no ESPIPE) and hang the rejection. Append writes are
-    # excluded the same way and fall through to the sync tail. Resolve the ring once
-    # here (skipped for an ineligible fd) and thread it into the seam.
-    let u =
-      if ringEligible:
-        uringInstance()
-      else:
-        nil
-    if not u.isNil:
-      when pinAppend:
-        # Append-carve-out tripwire: append has no write-at-end ring mode and must
-        # take the sync `write` tail (never suspends, never tracked). `ringEligible`
-        # (`... and not f.appendMode`) is the structural guarantee, so this never
-        # trips today — a debug-only guard catching a future change that routed append
-        # through the ring without wiring `trackSeekFut` (which would let `closeWait`
-        # close the fd with an append op still in flight against the caller's buffer).
-        assert not f.appendMode
-      # Re-check usability before submitting/tracking a *new* op: the refill loop and
-      # partial-write loops re-enter per chunk. Once `closeWait` set `f.closing` and
-      # snapshotted `seekFuts`, a leaf from a loop that resumed mid-drain would land
-      # outside the snapshot — `closeImpl` would then see it in flight and refuse to
-      # close (leaking the fd), and the deferred submit could reach a reused fd. The
-      # raw-proc entry guards only cover the first chunk; this per-chunk check is what
-      # makes `closeWait`'s "the seam rejects new ops" invariant hold.
-      #
-      # When the reject is `closeWait` draining (`f.closing`), surface a *cancellation*
-      # not an `AsyncFileError`: this chunk belongs to a caller op already in flight at
-      # snapshot time, so its awaiter is owed the `CancelledError` (like the siblings
-      # the drain cancels directly). chronos forbids `fail`-ing with `CancelledError`,
-      # hence `cancelAndSchedule`. A brand-new op started *after* `closeWait` is the
-      # different case the entry guards still reject with `AsyncFileError`.
+  #
+  template dispatchTo(instance: untyped, seamCall: untyped) =
+    ## When `instance` is usable, re-check the handle per chunk, submit, and
+    ## register the future for `closeWait`'s drain. The per-chunk re-check is
+    ## load-bearing: refill/partial-write loops re-enter, and a chunk slipping
+    ## in after `closeWait` snapshotted `seekFuts` would leak the fd. On
+    ## `f.closing` a chunk of an already-tracked op is owed `CancelledError`
+    ## (chronos forbids `fail`-ing with it, hence `cancelAndSchedule`); a
+    ## brand-new op is rejected with an error by the entry guards.
+    if not instance.isNil:
       if f.closing:
         return cancelledFuture(futId)
       let uerr = usabilityError(f)
       if not uerr.isNil:
         return failedFuture(futId, uerr)
-      let fut = uringSeam(u, cint(f.fd), buf, size, offset, context)
+      let fut = seamCall
       trackSeekFut(f, fut) # let close/closeWait drain it if still in flight
       return fut
+
+  when uringCompiled:
+    # Ring-eligible fds only: a non-seekable fd needs ESPIPE from the sync tail
+    # (an io_uring op on a pipe would block instead), and append has no
+    # write-at-end mode.
+    when pinAppend:
+      # Debug tripwire against routing append through the ring without wiring
+      # `trackSeekFut`.
+      assert not (ringEligible and f.appendMode)
+    let u =
+      if ringEligible:
+        uringInstance()
+      else:
+        nil
+    dispatchTo(u, uringSeam(u, cint(f.fd), buf, size, offset, context))
+  when threadPoolCompiled:
+    # Eligibility is `f.seekable` alone — a worker runs a plain sequential
+    # `write(2)` for append. Non-seekable fds still fall through so a
+    # misdirected `*At` gets its ESPIPE from the sync tail.
+    let p =
+      if f.seekable:
+        threadPoolInstance()
+      else:
+        nil
+    dispatchTo(p, poolSeam(f, p, buf, size, offset, context))
   let syncFut = newFuture[int](futId)
   try:
     syncFut.complete(syncBody)
@@ -224,11 +242,10 @@ proc readSeekable*(
   ## (`readBuffer`/`readBufferAt` and `readLine`'s read-ahead refill), so this is
   ## the one place the backend is chosen.
   ##
-  ## With the io_uring backend compiled in (`-d:chronosFileUring`) and usable here,
-  ## the read is submitted through io_uring and the future *suspends* until the CQE,
-  ## so it can be cancelled (draining the in-flight op first — see `uring_io`).
-  ## Otherwise a synchronous `pread` completes inline, so awaiting it never suspends
-  ## the caller and seekable I/O never yields to the dispatcher — the original behaviour.
+  ## Backend order: io_uring → thread pool → synchronous. The suspending
+  ## backends yield until the op completes and are cancellable (draining the
+  ## in-flight op first); the synchronous fallback completes inline and never
+  ## yields to the dispatcher.
   seekableSeam(
     f,
     buf,
@@ -239,6 +256,7 @@ proc readSeekable*(
     pinAppend = false,
     ringEligible = f.seekable,
     uringSeam = uringReadSeam,
+    poolSeam = poolReadSeam,
     syncBody = doPread(cint(f.fd), buf, size, offset, context),
   )
 
@@ -249,29 +267,23 @@ proc writeSeekable*(
   ## bytes from `buf`, returning the bytes written (> 0).
   ##
   ## Append-aware — under `fmAppend` it uses a sequential `write` (the kernel
-  ## appends atomically to the end of file, so `offset` is ignored; this is the
-  ## platform-independent append contract — `pwrite` would honour `offset` and
-  ## overwrite on POSIX-conforming platforms, appending only on Linux),
-  ## otherwise a `pwrite` at the absolute `offset`. Offset-agnostic: it never
-  ## touches `f.offset`, so the caller drives the partial-write loop and offset
-  ## bookkeeping. The companion of `readSeekable`.
+  ## appends atomically, so `offset` is ignored; `pwrite` would honour `offset`
+  ## and overwrite on POSIX-conforming platforms), otherwise a `pwrite` at the
+  ## absolute `offset`. Offset-agnostic: it never touches `f.offset`, so the
+  ## caller drives the partial-write loop and offset bookkeeping. The companion
+  ## of `readSeekable`.
   ##
-  ## With the io_uring backend compiled in and usable, a non-append write is
-  ## submitted through io_uring (suspends until the CQE, cancellable with
-  ## drain-on-cancel — see `uring_io`). Append-mode writes always take the
-  ## synchronous `write` path: io_uring's write needs an explicit offset and has
-  ## no "write at the current end" mode, so routing append through it would
-  ## reintroduce the stale-offset hazard the sequential `write` exists to avoid.
-  ## Without the backend (or when it is unusable) every write is the synchronous
-  ## syscall, completing immediately without suspending the caller.
+  ## Backend order: io_uring → thread pool → synchronous. The suspending
+  ## backends yield until the op completes and are cancellable (draining the
+  ## in-flight op first); the synchronous fallback completes inline and never
+  ## yields to the dispatcher.
   ##
-  ## Because append never reaches the io_uring branch it never suspends and is never
-  ## registered with `trackSeekFut`, so `closeWait` has nothing to drain for it (a
-  ## large append can still block the loop — the sole carve-out in the "seekable
-  ## writes are async" story). Re-routing append onto the io_uring seam later must
-  ## also wire `trackSeekFut`, or the drain would silently miss it. The carve-out is
-  ## held structurally by `ringEligible` (`f.seekable and not f.appendMode`); the
-  ## `assert not f.appendMode` (the `pinAppend` arg) is a debug tripwire on top.
+  ## Append is io_uring's one carve-out: it needs a sequential `write(2)`
+  ## (io_uring has no write-at-end mode) and falls through to the sync tail, so
+  ## it is neither suspended nor tracked — a large append can still block the
+  ## loop. The thread-pool backend has no such carve-out: a worker issues the
+  ## `write(2)` itself, so pool builds suspend and drain append writes like any
+  ## other chunk.
   seekableSeam(
     f,
     buf,
@@ -282,6 +294,7 @@ proc writeSeekable*(
     pinAppend = true,
     ringEligible = f.seekable and not f.appendMode,
     uringSeam = uringWriteSeam,
+    poolSeam = poolWriteSeam,
     syncBody = (
       if f.appendMode:
         doWrite(cint(f.fd), buf, size, context)
@@ -298,30 +311,22 @@ proc refillReadBuf*(
   ## Returns false at EOF (rbuf left empty). Seekable `readLine` helper; only
   ## called once the previous buffer is exhausted (rpos == rbuf.len), so
   ## overwriting `rbuf` drops no unconsumed bytes. Reuses the existing `rbuf`
-  ## allocation across refills (setLen up to the chunk then down to the bytes
-  ## read keeps the capacity), so successive readLines do not reallocate a 4 KiB
-  ## buffer per refill.
+  ## allocation across refills.
   ##
-  ## Single-in-flight guard: `readLine` holds the `offset` slot once for the whole
-  ## line and calls this with `alreadyGuarded = true`, so a concurrent op is
-  ## rejected for the entire op (not just per refill — a per-refill guard would
-  ## leave a gap once the seam suspends). Standalone (false) it takes the slot.
+  ## Single-in-flight guard: `readLine` holds the `offset` slot once for the
+  ## whole line and calls this with `alreadyGuarded = true`; standalone (false)
+  ## it takes the slot.
   ##
-  ## Cancellation / error safety: the buffer grows to `chunkSize` before the seam
-  ## read (the sole suspension point). If that read aborts before committing — an
-  ## I/O error, or a cancellation (reachable under the io_uring backend, which can
-  ## leave a read in flight; on the synchronous backend the seam completes inline,
-  ## so only an I/O error can abort here) — the `finally` drops the grown,
-  ## zero-filled buffer back to empty with `f.offset` untouched. Since refill is
-  ## only entered with the previous buffer consumed, that restores the exact
-  ## pre-refill position (`getFilePos == offset - pushback`): no phantom zeros, no
-  ## drift, and the next readLine re-reads the same chunk.
+  ## Cancellation / error safety: the buffer grows to `chunkSize` before the
+  ## seam read (the sole suspension point). If that read aborts before
+  ## committing — an I/O error or a cancellation — the `finally` drops the
+  ## grown buffer back to empty with `f.offset` untouched. Since refill is only
+  ## entered with the previous buffer consumed, that restores the exact
+  ## pre-refill position: no phantom zeros, no drift.
   withOffsetGuard(f, alreadyGuarded):
     # Precondition the rollback depends on: refill is entered with the previous
-    # buffer fully consumed (`rpos == rbuf.len`) and `f.offset` not yet advanced
-    # for this refill. That is what makes "leave `f.offset` untouched" restore the
-    # exact pre-refill position. A future caller that enters with unconsumed bytes
-    # or a half-advanced offset would drift silently — pin the invariant here.
+    # buffer fully consumed and `f.offset` not yet advanced, so leaving
+    # `f.offset` untouched restores the exact pre-refill position.
     assert f.rpos == f.rbuf.len
     f.rbuf.setLen(chunkSize)
 
