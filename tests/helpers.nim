@@ -9,6 +9,43 @@
 import std/[os, strutils]
 export os, strutils
 
+import ../chronos_file/[uring_io, thread_pool_io]
+# Re-exported so a test can name a single backend without repeating the
+# conditional import. Both modules are compile-time stubs when their backend is
+# off, so this costs nothing.
+export uring_io, thread_pool_io
+
+# `seekSeamSuspends`: true when a suspending backend (io_uring or the thread
+# pool) is compiled in. Taken from the library rather than recomputed here, so
+# tests and `closeImpl`'s guard cannot drift. Compile-time only — see
+# `seekSeamAvailable` for the runtime half.
+from ../chronos_file/posix_handle import seekSeamSuspends
+export seekSeamSuspends
+
+proc seekSeamAvailable*(): bool =
+  ## True when a compiled-in suspending backend is actually usable on this
+  ## thread. When false with `seekSeamSuspends` true (old kernel, sandbox,
+  ## thread-spawn failure) the seam degrades to the inline `pread`/`pwrite`, so
+  ## the suspending tests must `skip()`.
+  ##
+  ## **Not a passive query**: the probes are the backends' lazy constructors, so
+  ## the first call on a thread builds whatever is compiled in (spawning pool
+  ## workers, held until `closePool`/process exit) and latches the result.
+  uringAvailable() or threadPoolAvailable()
+
+proc poolWins*(): bool =
+  ## True when a seekable op on this build really is dispatched to the thread
+  ## pool: compiled in, not pre-empted by a usable io_uring, and the pool
+  ## actually started. Shared here so the pool tests cannot drift on what "the
+  ## pool wins" means. Same lazy-construction caveat as `seekSeamAvailable`.
+  when not threadPoolCompiled:
+    false
+  else:
+    when uringCompiled:
+      if uringAvailable():
+        return false
+    threadPoolAvailable()
+
 var counter = 0
 
 proc tempPath*(suffix: string): string =

@@ -66,6 +66,13 @@ jobs:
       run: |
         nimble test -y
 
+    # The default build here is the thread pool (POSIX, no io_uring), so without
+    # this step the synchronous seekable tail and the tests pinning its inline
+    # contract are compiled out of every job in this workflow.
+    - name: Run synchronous-backend unit test
+      run: |
+        nimble testSync -y
+
   test-uring:
     runs-on: 'ubuntu-latest'
     timeout-minutes: 30
@@ -101,3 +108,65 @@ jobs:
 
     - name: Run io_uring unit tests
       run: nimble testUring -y
+
+    # The only job with iori installed that can also compile the pool: both
+    # `when` branches of `seekableSeam` are active simultaneously here, which no
+    # other job exercises.
+    - name: Run io_uring + thread-pool unit tests
+      run: nimble testUringPool -y
+
+  # The `test` job (macOS) already exercises the pool, since it is on by default
+  # on every POSIX target without io_uring. This job pins it on Linux, where the
+  # default build would otherwise be the same one `test-uring` covers, and adds
+  # the stress test.
+  test-threadpool:
+    runs-on: 'ubuntu-latest'
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        nim-version:
+          - '2.0.16'
+          - 'stable'
+          - 'devel'
+
+    steps:
+    - uses: actions/checkout@v6
+
+    - name: Cache nimble
+      uses: actions/cache@v5
+      with:
+        path: ~/.nimble
+        key: threadpool-tests-nimble-v1-${{ matrix.nim-version }}-${{ github.sha }}
+        restore-keys: |
+          threadpool-tests-nimble-v1-${{ matrix.nim-version }}-
+
+    - uses: jiro4989/setup-nim-action@v2
+      with:
+        nim-version: ${{ matrix.nim-version }}
+        repo-token: ${{ secrets.GITHUB_TOKEN }}
+      if: matrix.nim-version != 'devel'
+
+    - uses: jiro4989/setup-nim-action@v2
+      with:
+        nim-version: ${{ matrix.nim-version }}
+        use-nightlies: true
+        repo-token: ${{ secrets.GITHUB_TOKEN }}
+      if: matrix.nim-version == 'devel'
+
+    - name: Run thread-pool backend tests
+      run: nimble testThreadPool -y
+
+    # Same reason as the macOS job's synchronous step, run here too so the
+    # inline `pread`/`pwrite` tail is exercised on Linux as well as macOS.
+    - name: Run synchronous-backend tests
+      run: nimble testSync -y
+
+    - name: Run thread-pool stress test
+      run: nimble testThreadPoolStress -y
+
+    # Caps RLIMIT_NPROC to force the pool's construction to fail, then checks the
+    # degradation to the synchronous tail. Runs in its own binary because the cap
+    # is process-wide; skips itself on a privileged runner where it cannot inject.
+    - name: Run thread-pool runtime-fallback test
+      run: nimble testThreadPoolFallback -y
