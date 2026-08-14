@@ -149,14 +149,11 @@ suite "chronos_file: thread-pool backend":
     # so `dst` holds the file's bytes when `cancelAndWait` returns. Checking the
     # buffer — not just `cancelled()` — is what tells the two apart.
     #
-    # The file lives on the working directory's filesystem, not `getTempDir()`:
-    # the wall of flushes only holds the workers back while fsync takes real
-    # time, which tmpfs does not. A real filesystem is what makes a force-cancel
-    # regression get *caught*.
+    # realFsPath: the flush wall only holds workers while fsync takes real time.
     if not poolWins():
       skip()
       return
-    let path = getCurrentDir() / "chronos_file_test_drain_order.bin"
+    let path = realFsPath("chronos_file_test_drain_order.bin")
     let f = openAsync(path, fmReadWrite)
     await f.write(@[byte 1, 2, 3, 4])
 
@@ -271,13 +268,11 @@ suite "chronos_file: thread-pool backend":
       # settle with success or `AsyncFileError` — under the old cancel path this
       # died with a Defect.
       #
-      # The file lives on the working directory's filesystem, not `getTempDir()`:
-      # on tmpfs fsync is a no-op, so workers drain every job before the sweep
-      # and the fail-not-cancel path never runs — the test then skips.
+      # realFsPath: on tmpfs fsync is a no-op and the sweep path never runs.
       if not poolWins():
         skip()
         return
-      let path = getCurrentDir() / "chronos_file_test_flush_sweep.bin"
+      let path = realFsPath("chronos_file_test_flush_sweep.bin")
       let f = openAsync(path, fmReadWrite)
       await f.write(@[byte 1, 2, 3])
 
@@ -314,7 +309,7 @@ suite "chronos_file: thread-pool backend":
       if not poolWins():
         skip()
         return
-      let path = getCurrentDir() / "chronos_file_test_rw_sweep.bin"
+      let path = realFsPath("chronos_file_test_rw_sweep.bin")
       let f = openAsync(path, fmReadWrite)
       await f.write(@[byte 1, 2, 3])
 

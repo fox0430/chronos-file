@@ -52,6 +52,18 @@ proc tempPath*(suffix: string): string =
   inc counter
   getTempDir() / ("chronos_file_test_" & $counter & suffix)
 
+proc realFsPath*(suffix: string): string =
+  ## Scratch path for the fsync-backed pool tests, kept out of the repo root.
+  ##
+  ## Assumes the cache dir is a real filesystem, so fsync takes real time and
+  ## the flush wall holds the workers. `$XDG_CACHE_HOME` (Linux/macOS) pointing
+  ## at a tmpfs would make fsync a no-op and the tests degrade to a skip or a
+  ## vacuous pass.
+  let dir = getCacheDir() / "chronos_file_tests"
+  createDir(dir)
+  result = dir / suffix
+  removeFile(result)
+
 proc toBytes*(s: string): seq[byte] =
   result = newSeq[byte](s.len)
   for i, c in s:
